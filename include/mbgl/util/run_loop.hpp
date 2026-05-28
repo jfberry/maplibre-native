@@ -45,6 +45,12 @@ public:
 
     void run();
     void runOnce();
+    /// Like runOnce() but blocks up to timeout_ms in the underlying event
+    /// loop's epoll_wait (uv_run with UV_RUN_ONCE, bounded by an internal
+    /// one-shot uv_timer_t). timeout_ms == 0 degrades to non-blocking
+    /// runOnce(). Returns true if at least one non-timeout callback fired;
+    /// false if the deadline expired before any other event arrived.
+    bool runOnce(uint64_t timeout_ms);
     void stop();
 
     void updateTime();

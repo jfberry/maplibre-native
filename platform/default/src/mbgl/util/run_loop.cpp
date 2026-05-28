@@ -147,6 +147,67 @@ void RunLoop::runOnce() {
     uv_run(impl->loop, UV_RUN_NOWAIT);
 }
 
+bool RunLoop::runOnce(uint64_t timeout_ms) {
+    MBGL_VERIFY_THREAD(tid);
+
+    if (timeout_ms == 0) {
+        uv_run(impl->loop, UV_RUN_NOWAIT);
+        // The non-blocking path has no opinion on whether anything fired —
+        // mirror runOnce() semantics for that case.
+        return true;
+    }
+
+    // One-shot timer bounds the epoll_wait inside UV_RUN_ONCE. The timer's
+    // callback flips state.timed_out so we can report whether the wakeup
+    // was the deadline expiring vs an inbound event. The timer is
+    // stack-allocated; we must spin the loop until state.closed is set by
+    // the close callback before this function returns so the handle is
+    // not reaped while libuv still references it. (uv_is_closing returns
+    // non-zero for both "closing" and "closed" — can't gate the spin on
+    // that.)
+    struct TimerState {
+        bool timed_out = false;
+        bool closed = false;
+    } state;
+    uv_timer_t timer;
+    if (uv_timer_init(impl->loop, &timer) != 0) {
+        throw std::runtime_error("Failed to init RunLoop timeout timer.");
+    }
+    timer.data = &state;
+    // Refresh the loop's internal monotonic clock so the timeout is measured
+    // against the current wall time rather than the last cached tick — the
+    // same fix mbgl::util::Timer applies in timer.cpp:38. Without this, the
+    // timer's deadline can be set "in the past" relative to the loop's stale
+    // now() and uv_run blocks indefinitely.
+    uv_update_time(impl->loop);
+    auto on_close = [](uv_handle_t* h) {
+        static_cast<TimerState*>(h->data)->closed = true;
+    };
+    if (uv_timer_start(
+            &timer,
+            [](uv_timer_t* t) {
+                static_cast<TimerState*>(t->data)->timed_out = true;
+            },
+            timeout_ms,
+            0) != 0) {
+        uv_close(reinterpret_cast<uv_handle_t*>(&timer), on_close);
+        while (!state.closed) {
+            uv_run(impl->loop, UV_RUN_NOWAIT);
+        }
+        throw std::runtime_error("Failed to start RunLoop timeout timer.");
+    }
+
+    uv_run(impl->loop, UV_RUN_ONCE);
+
+    uv_timer_stop(&timer);
+    uv_close(reinterpret_cast<uv_handle_t*>(&timer), on_close);
+    while (!state.closed) {
+        uv_run(impl->loop, UV_RUN_NOWAIT);
+    }
+
+    return !state.timed_out;
+}
+
 void RunLoop::stop() {
     invoke([&] { uv_unref(impl->holderHandle()); });
 }
